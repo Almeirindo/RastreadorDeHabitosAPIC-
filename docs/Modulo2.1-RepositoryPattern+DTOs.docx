@@ -1,0 +1,87 @@
+Módulo 2 — Repository Pattern + DTOs
+
+Agora vamos refatorar o que já funciona. Duas mudanças, uma de cada vez, pra você sentir o motivo de cada uma.
+
+Por que Repository Pattern?
+
+Hoje o HabitsController fala diretamente com o AppDbContext (EF Core). Isso funciona, mas mistura duas responsabilidades: "como expor a API" e "como acessar o banco". Com Repository, o controller passa a depender de uma abstração (IHabitRepository), não do EF diretamente — isso facilita testes (você pode mockar o repositório) e troca de estratégia de acesso a dados no futuro.
+
+Passo 1: Criar a interface do repositório
+
+Repositories/IHabitRepository.cs:
+using HabitTracker.Api.Models;
+
+
+namespace HabitTracker.Api.Repository;
+public interface IHabitRepository
+{
+    Task<IEnumerable<Habit>> GetAllAsync();
+    Task<Habit?> GetByIdAsync(int id);
+    Task<Habit> CreateAsync(Habit habit);
+    Task<bool> UpdateAsync(Habit habit);
+    Task<bool> DeleteAsync(int id);
+     Task<bool> ExistsAsync(int id);
+}
+Passo 2: Implementar o repositório
+using Microsoft.EntityFrameworkCore;
+using HabitTracker.Api.Data;
+using HabitTracker.Api.Models;
+using HabitTracker.Api.Repository;
+
+namespace HabitTracker.Api.Repositories;
+
+
+
+public class HabitRepository : IHabitRepository
+{
+    private readonly AppDbContext _context;
+
+    public HabitRepository(AppDbContext context)
+    {
+        _context = context;
+    }
+
+    public async Task<IEnumerable<Habit>> GetAllAsync()
+        => await _context.Habits.ToListAsync();
+
+    public async Task<Habit?> GetByIdAsync(int id)
+        => await _context.Habits.FindAsync(id);
+
+    public async Task<Habit> CreateAsync(Habit habit)
+    {
+        _context.Habits.Add(habit);
+        await _context.SaveChangesAsync();
+        return habit;
+    }
+
+    public async Task<bool> UpdateAsync(Habit habit)
+    {
+        _context.Entry(habit).State = EntityState.Modified;
+
+        try
+        {
+            await _context.SaveChangesAsync();
+            return true;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            if (!await ExistsAsync(habit.Id))
+                return false;
+            throw;
+        }
+    }
+
+    public async Task<bool> DeleteAsync(int id)
+    {
+        var habit = await _context.Habits.FindAsync(id);
+        if (habit == null)
+            return false;
+
+        _context.Habits.Remove(habit);
+        await _context.SaveChangesAsync();
+        return true;
+    }
+
+    public async Task<bool> ExistsAsync(int id)
+        => await _context.Habits.AnyAsync(h => h.Id == id);
+}

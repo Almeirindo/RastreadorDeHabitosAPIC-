@@ -1,0 +1,333 @@
+Módulo 2 — Habit Tracker API: Repository Pattern + DTOs + AutoMapper
+
+Pré-requisito: Módulo 1 concluído (projeto rodando com CRUD direto no controller via AppDbContext).
+
+Parte 1: Repository Pattern
+Por que?
+
+O controller falava diretamente com AppDbContext (EF Core). Isso mistura "como expor a API" com "como acessar o banco". Com Repository, o controller depende de uma abstração (IHabitRepository), o que facilita testes (mock do repositório) e troca de estratégia de acesso a dados no futuro.
+
+Passo 1: Interface do repositório
+
+Repositories/IHabitRepository.cs:
+
+csharp
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Repositories;
+
+public interface IHabitRepository
+{
+    Task<IEnumerable<Habit>> GetAllAsync();
+    Task<Habit?> GetByIdAsync(int id);
+    Task<Habit> CreateAsync(Habit habit);
+    Task<bool> UpdateAsync(Habit habit);
+    Task<bool> DeleteAsync(int id);
+    Task<bool> ExistsAsync(int id);
+}
+Passo 2: Implementação
+
+Repositories/HabitRepository.cs:
+
+csharp
+using Microsoft.EntityFrameworkCore;
+using HabitTracker.Api.Data;
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Repositories;
+
+public class HabitRepository : IHabitRepository
+{
+    private readonly AppDbContext _context;
+
+    public HabitRepository(AppDbContext context)
+    {
+        _context = context;
+    }
+
+    public async Task<IEnumerable<Habit>> GetAllAsync()
+        => await _context.Habits.ToListAsync();
+
+    public async Task<Habit?> GetByIdAsync(int id)
+        => await _context.Habits.FindAsync(id);
+
+    public async Task<Habit> CreateAsync(Habit habit)
+    {
+        _context.Habits.Add(habit);
+        await _context.SaveChangesAsync();
+        return habit;
+    }
+
+    public async Task<bool> UpdateAsync(Habit habit)
+    {
+        _context.Entry(habit).State = EntityState.Modified;
+
+        try
+        {
+            await _context.SaveChangesAsync();
+            return true;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            if (!await ExistsAsync(habit.Id))
+                return false;
+            throw;
+        }
+    }
+
+    public async Task<bool> DeleteAsync(int id)
+    {
+        var habit = await _context.Habits.FindAsync(id);
+        if (habit == null)
+            return false;
+
+        _context.Habits.Remove(habit);
+        await _context.SaveChangesAsync();
+        return true;
+    }
+
+    public async Task<bool> ExistsAsync(int id)
+        => await _context.Habits.AnyAsync(h => h.Id == id);
+}
+Passo 3: Registrar no Program.cs
+csharp
+using HabitTracker.Api.Repositories;
+
+builder.Services.AddScoped<IHabitRepository, HabitRepository>();
+
+AddScoped cria uma instância por requisição — mesmo ciclo de vida do DbContext.
+
+Atenção ao namespace: use Repositories (plural) de forma consistente em todos os arquivos e using. Um erro comum é o VS Code sugerir Repository (singular) no auto-complete, criando namespace inconsistente entre arquivos.
+
+Parte 2: DTOs
+Por que?
+
+Expor a entidade Habit direto na API acopla o contrato da API ao schema do banco, e pode vazar dados indevidos quando o modelo crescer (relacionamentos, campos internos). DTOs definem exatamente o que entra e sai da API.
+
+Passo 1: Criar os DTOs
+
+DTOs/HabitDto.cs (saída):
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class HabitDto
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public bool IsActive { get; set; }
+}
+
+DTOs/CreateHabitDto.cs (entrada, criação):
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class CreateHabitDto
+{
+    public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
+}
+
+DTOs/UpdateHabitDto.cs (entrada, atualização):
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class UpdateHabitDto
+{
+    public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
+    public bool IsActive { get; set; }
+}
+Parte 3: AutoMapper
+Por que?
+
+Mapeamento manual (MapToDto) funciona com uma entidade simples, mas fica repetitivo conforme o projeto cresce (novos DTOs para listas resumidas, detalhes, estatísticas). AutoMapper centraliza essa lógica em Profiles e aplica por convenção de nomes.
+
+Passo 1: Instalar o pacote
+powershell
+dotnet add package AutoMapper
+
+Desde a v12+, a extensão de DI já vem incluída — não precisa instalar AutoMapper.Extensions.Microsoft.DependencyInjection separadamente.
+
+Passo 2: Criar o Mapping Profile
+
+Mapping/HabitProfile.cs:
+
+csharp
+using AutoMapper;
+using HabitTracker.Api.DTOs;
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Mapping;
+
+public class HabitProfile : Profile
+{
+    public HabitProfile()
+    {
+        CreateMap<Habit, HabitDto>();
+
+        CreateMap<CreateHabitDto, Habit>()
+            .ForMember(dest => dest.Id, opt => opt.Ignore())
+            .ForMember(dest => dest.CreatedAt, opt => opt.Ignore())
+            .ForMember(dest => dest.IsActive, opt => opt.Ignore());
+
+        CreateMap<UpdateHabitDto, Habit>()
+            .ForMember(dest => dest.Id, opt => opt.Ignore())
+            .ForMember(dest => dest.CreatedAt, opt => opt.Ignore());
+    }
+}
+
+.ForMember(..., opt => opt.Ignore()) diz explicitamente que aquela propriedade do destino não vem desse DTO — evita erro de validação de configuração do AutoMapper e deixa claro, por escrito, o que cada mapeamento cobre.
+
+Passo 3: Registrar no Program.cs
+csharp
+using AutoMapper;
+using HabitTracker.Api.Mapping;
+
+builder.Services.AddAutoMapper(cfg => cfg.AddProfile<HabitProfile>());
+
+Não é necessário registrar manualmente com AddSingleton<IMapper>(sp => { new MapperConfiguration(...) }) — o método de extensão AddAutoMapper já faz isso com o ciclo de vida correto.
+
+Parte 4: Controller final (Repository + DTOs + AutoMapper juntos)
+
+Controllers/HabitsController.cs:
+
+csharp
+using Microsoft.AspNetCore.Mvc;
+using AutoMapper;
+using HabitTracker.Api.DTOs;
+using HabitTracker.Api.Models;
+using HabitTracker.Api.Repositories;
+
+namespace HabitTracker.Api.Controllers;
+
+[ApiController]
+[Route("api/[controller]")]
+public class HabitsController : ControllerBase
+{
+    private readonly IHabitRepository _repository;
+    private readonly IMapper _mapper;
+
+    public HabitsController(IHabitRepository repository, IMapper mapper)
+    {
+        _repository = repository;
+        _mapper = mapper;
+    }
+
+    [HttpGet]
+    public async Task<ActionResult<IEnumerable<HabitDto>>> GetHabits()
+    {
+        var habits = await _repository.GetAllAsync();
+        return Ok(_mapper.Map<IEnumerable<HabitDto>>(habits));
+    }
+
+    [HttpGet("{id}")]
+    public async Task<ActionResult<HabitDto>> GetHabit(int id)
+    {
+        var habit = await _repository.GetByIdAsync(id);
+        if (habit == null)
+            return NotFound();
+
+        return Ok(_mapper.Map<HabitDto>(habit));
+    }
+
+    [HttpPost]
+    public async Task<ActionResult<HabitDto>> CreateHabit(CreateHabitDto dto)
+    {
+        var habit = _mapper.Map<Habit>(dto);
+        habit.CreatedAt = DateTime.UtcNow;
+        habit.IsActive = true;
+
+        var created = await _repository.CreateAsync(habit);
+
+        return CreatedAtAction(nameof(GetHabit), new { id = created.Id }, _mapper.Map<HabitDto>(created));
+    }
+
+    [HttpPut("{id}")]
+    public async Task<IActionResult> UpdateHabit(int id, UpdateHabitDto dto)
+    {
+        var habit = await _repository.GetByIdAsync(id);
+        if (habit == null)
+            return NotFound();
+
+        _mapper.Map(dto, habit); // mapeia por cima do existente — preserva Id e CreatedAt
+
+        var success = await _repository.UpdateAsync(habit);
+        if (!success)
+            return NotFound();
+
+        return NoContent();
+    }
+
+    [HttpDelete("{id}")]
+    public async Task<IActionResult> DeleteHabit(int id)
+    {
+        var success = await _repository.DeleteAsync(id);
+        if (!success)
+            return NotFound();
+
+        return NoContent();
+    }
+}
+
+_mapper.Map(dto, habit) (sobrecarga com dois argumentos) mapeia por cima de um objeto já existente — é assim que Id e CreatedAt são preservados no PUT, já que não vêm do UpdateHabitDto.
+
+Program.cs completo até este ponto
+csharp
+using HabitTracker.Api.Data;
+using Microsoft.EntityFrameworkCore;
+using HabitTracker.Api.Repositories;
+using HabitTracker.Api.Mapping;
+using AutoMapper;
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddControllers();
+builder.Services.AddOpenApi();
+
+builder.Services.AddDbContext<AppDbContext>(options =>
+    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
+
+builder.Services.AddScoped<IHabitRepository, HabitRepository>();
+
+builder.Services.AddAutoMapper(cfg => cfg.AddProfile<HabitProfile>());
+
+var app = builder.Build();
+
+if (app.Environment.IsDevelopment())
+{
+    app.MapOpenApi();
+}
+
+app.UseHttpsRedirection();
+app.UseAuthorization();
+app.MapControllers();
+app.Run();
+Passo final: build e teste
+powershell
+dotnet build
+dotnet run
+
+Testar no Swagger (https://localhost:5000/swagger):
+
+POST /api/Habits — cria (só aceita name e description)
+GET /api/Habits — lista
+PUT /api/Habits/{id} — atualiza (confirma que Id e CreatedAt não mudam)
+DELETE /api/Habits/{id} — remove
+Resultado do Módulo 2
+✅ IHabitRepository / HabitRepository isolando acesso a dados do controller
+✅ DTOs (HabitDto, CreateHabitDto, UpdateHabitDto) separando contrato da API do modelo de banco
+✅ AutoMapper com HabitProfile substituindo mapeamento manual
+✅ Controller enxuto, só orquestrando repositório + mapper
+Pontos de atenção / troubleshooting
+Problema	Causa	Solução
+CS0246: IMapper não pode ser encontrado	Faltou using AutoMapper; no Program.cs	Adicionar o using
+Namespace inconsistente (Repository vs Repositories)	Auto-complete do editor sugeriu singular em algum arquivo	Padronizar todos os arquivos/using para Repositories (plural)
+Registro verboso do AutoMapper com AddSingleton<IMapper> manual	Não usar o método de extensão pronto	Trocar por builder.Services.AddAutoMapper(cfg => cfg.AddProfile<HabitProfile>());
+Próximo módulo
+
+Módulo 3 — Autenticação e JWT: vamos criar o sistema de usuários (registro/login), gerar tokens JWT, e proteger os endpoints de Habits para que cada usuário só veja seus próprios hábitos.

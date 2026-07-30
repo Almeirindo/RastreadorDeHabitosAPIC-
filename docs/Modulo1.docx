@@ -1,0 +1,341 @@
+# Módulo 1 — Habit Tracker API: Setup + CRUD Básico
+
+**Stack:** .NET 10 (Web API) + Entity Framework Core + PostgreSQL
+**Ambiente:** VS Code + .NET CLI + Windows PowerShell
+
+---
+
+## Pré-requisitos
+
+- .NET SDK 10 instalado (`dotnet --version` para confirmar)
+- PostgreSQL rodando localmente, com usuário/senha conhecidos
+- VS Code com extensão C# (opcional, mas recomendado)
+
+> **Nota sobre PowerShell:** o operador `&&` só funciona em PowerShell 7+. No PowerShell 5.1 (padrão do Windows), use `;` para encadear comandos, ou rode um comando por vez — é mais seguro para debugar.
+
+---
+
+## Passo 1: Criar a solução e o projeto
+
+```powershell
+mkdir HabitTracker
+cd HabitTracker
+
+dotnet new sln -n HabitTracker
+dotnet new webapi -n HabitTracker.Api -controllers
+dotnet sln add HabitTracker.Api/HabitTracker.Api.csproj
+```
+
+- `dotnet new sln` cria o arquivo de solução (`.sln`), que agrupa projetos.
+- `-controllers` garante que o template use Controllers (MVC clássico) em vez de Minimal APIs — necessário para trabalhar bem com Repository Pattern, DTOs, etc. nos próximos módulos.
+
+---
+
+## Passo 2: Instalar pacotes do EF Core + PostgreSQL
+
+```powershell
+cd HabitTracker.Api
+
+dotnet add package Npgsql.EntityFrameworkCore.PostgreSQL
+dotnet add package Microsoft.EntityFrameworkCore.Design
+```
+
+Instalar a ferramenta global do EF (uma vez só, por máquina):
+
+```powershell
+dotnet tool install --global dotnet-ef
+```
+
+---
+
+## Passo 3: Estrutura de pastas
+
+Dentro de `HabitTracker.Api`, criar:
+
+```
+HabitTracker.Api/
+├── Models/
+│   └── Habit.cs
+├── Data/
+│   └── AppDbContext.cs
+├── Controllers/
+│   └── HabitsController.cs
+├── appsettings.json
+└── Program.cs
+```
+
+> Apagar `WeatherForecastController.cs` (em `Controllers/`) e `WeatherForecast.cs` (na raiz) — são exemplos do template, não usamos.
+
+---
+
+## Passo 4: Criar a entidade `Habit`
+
+`Models/Habit.cs`:
+
+```csharp
+namespace HabitTracker.Api.Models;
+
+public class Habit
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public bool IsActive { get; set; } = true;
+}
+```
+
+---
+
+## Passo 5: Criar o `AppDbContext`
+
+`Data/AppDbContext.cs`:
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Data;
+
+public class AppDbContext : DbContext
+{
+    public AppDbContext(DbContextOptions<AppDbContext> options) : base(options) { }
+
+    public DbSet<Habit> Habits => Set<Habit>();
+}
+```
+
+---
+
+## Passo 6: Configurar a connection string
+
+`appsettings.json`:
+
+```json
+{
+  "ConnectionStrings": {
+    "DefaultConnection": "Host=localhost;Port=5432;Database=habittracker;Username=postgres;Password=SUA_SENHA_AQUI"
+  },
+  "Logging": {
+    "LogLevel": {
+      "Default": "Information",
+      "Microsoft.AspNetCore": "Warning"
+    }
+  },
+  "AllowedHosts": "*"
+}
+```
+
+---
+
+## Passo 7: Registrar o DbContext no `Program.cs`
+
+Adicionar, antes de `var app = builder.Build();`:
+
+```csharp
+using HabitTracker.Api.Data;
+using Microsoft.EntityFrameworkCore;
+
+// ...
+
+builder.Services.AddDbContext<AppDbContext>(options =>
+    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
+```
+
+---
+
+## Passo 8: Criar e aplicar a migration
+
+```powershell
+dotnet ef migrations add InitialCreate
+dotnet ef database update
+```
+
+- `migrations add` gera o código C# que descreve as mudanças de schema.
+- `database update` aplica no Postgres — cria o banco `habittracker` (se não existir) e a tabela `Habits`.
+
+> É normal aparecer um `fail:` de conexão inicial seguido de `CREATE DATABASE habittracker;` — o EF tenta conectar, não encontra o banco, e o cria automaticamente antes de aplicar a migration. Não é um erro real.
+
+---
+
+## Passo 9: Criar o CRUD no Controller
+
+`Controllers/HabitsController.cs`:
+
+```csharp
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using HabitTracker.Api.Data;
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Controllers;
+
+[ApiController]
+[Route("api/[controller]")]
+public class HabitsController : ControllerBase
+{
+    private readonly AppDbContext _context;
+
+    public HabitsController(AppDbContext context)
+    {
+        _context = context;
+    }
+
+    // GET: api/habits
+    [HttpGet]
+    public async Task<ActionResult<IEnumerable<Habit>>> GetHabits()
+    {
+        return await _context.Habits.ToListAsync();
+    }
+
+    // GET: api/habits/5
+    [HttpGet("{id}")]
+    public async Task<ActionResult<Habit>> GetHabit(int id)
+    {
+        var habit = await _context.Habits.FindAsync(id);
+
+        if (habit == null)
+            return NotFound();
+
+        return habit;
+    }
+
+    // POST: api/habits
+    [HttpPost]
+    public async Task<ActionResult<Habit>> CreateHabit(Habit habit)
+    {
+        _context.Habits.Add(habit);
+        await _context.SaveChangesAsync();
+
+        return CreatedAtAction(nameof(GetHabit), new { id = habit.Id }, habit);
+    }
+
+    // PUT: api/habits/5
+    [HttpPut("{id}")]
+    public async Task<IActionResult> UpdateHabit(int id, Habit habit)
+    {
+        if (id != habit.Id)
+            return BadRequest();
+
+        _context.Entry(habit).State = EntityState.Modified;
+
+        try
+        {
+            await _context.SaveChangesAsync();
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            if (!await _context.Habits.AnyAsync(h => h.Id == id))
+                return NotFound();
+            else
+                throw;
+        }
+
+        return NoContent();
+    }
+
+    // DELETE: api/habits/5
+    [HttpDelete("{id}")]
+    public async Task<IActionResult> DeleteHabit(int id)
+    {
+        var habit = await _context.Habits.FindAsync(id);
+        if (habit == null)
+            return NotFound();
+
+        _context.Habits.Remove(habit);
+        await _context.SaveChangesAsync();
+
+        return NoContent();
+    }
+}
+```
+
+---
+
+## Passo 10: Corrigir o `launchSettings.json`
+
+Em `Properties/launchSettings.json`, garantir que os perfis fiquem **dentro** da propriedade `"profiles"` (esse é um erro comum: colar o conteúdo de um perfil solto na raiz do JSON quebra o arquivo):
+
+```json
+{
+  "$schema": "https://json.schemastore.org/launchsettings.json",
+  "profiles": {
+    "https": {
+      "commandName": "Project",
+      "dotnetRunMessages": true,
+      "launchBrowser": false,
+      "applicationUrl": "https://localhost:5000;http://localhost:5001",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development"
+      }
+    }
+  }
+}
+```
+
+---
+
+## Passo 11: Rodar e testar
+
+```powershell
+dotnet run
+```
+
+Saída esperada:
+
+```
+Now listening on: https://localhost:5000
+Now listening on: http://localhost:5001
+Hosting environment: Development
+```
+
+Se o navegador reclamar de certificado não confiável (comum em ambiente local), rodar uma vez, com o servidor parado:
+
+```powershell
+dotnet dev-certs https --trust
+```
+
+Abrir o Swagger:
+
+```
+https://localhost:5000/swagger
+```
+
+Testar `POST /api/Habits` com:
+
+```json
+{
+  "name": "Beber 2L de água",
+  "description": "Manter hidratação ao longo do dia",
+  "isActive": true
+}
+```
+
+Esperado: `201 Created` com o hábito criado (incluindo `id` gerado). Em seguida, testar `GET /api/Habits` e confirmar que o registro aparece.
+
+---
+
+## Resultado do Módulo 1
+
+Ao final deste módulo, você tem rodando:
+
+- ✅ Projeto ASP.NET Core Web API (net10.0) com Controllers
+- ✅ EF Core conectado ao PostgreSQL via Npgsql
+- ✅ Entidade `Habit` migrada para o banco
+- ✅ CRUD completo (`GET`, `GET/{id}`, `POST`, `PUT`, `DELETE`) funcional via Swagger
+
+## Pontos de atenção / troubleshooting comuns
+
+| Problema | Causa | Solução |
+|---|---|---|
+| `The 'profiles' property... is not a JSON object` | Conteúdo do perfil fora da chave `"profiles"` no `launchSettings.json` | Envolver o(s) perfil(is) dentro de `"profiles": { ... }` |
+| `&&` não encadeia comandos no PowerShell | PowerShell 5.1 não suporta `&&` | Usar `;` ou rodar um comando por vez |
+| `fail: ...connection to database 'habittracker'` ao rodar `database update` | Comportamento normal — banco ainda não existe na primeira tentativa | Ignorar; o EF cria o banco automaticamente em seguida |
+| Aviso `NU1903` sobre `Microsoft.OpenApi` | Vulnerabilidade conhecida na versão do pacote (dependência do Swagger) | Não bloqueia o build; pode ser resolvido futuramente atualizando o pacote |
+| Certificado HTTPS não confiável no navegador | Certificado de desenvolvimento autoassinado | `dotnet dev-certs https --trust` (uma vez, com servidor parado) |
+
+---
+
+## Próximo módulo
+
+**Módulo 2 — Repository Pattern + DTOs:** vamos extrair a lógica de acesso a dados do controller para um Repository, e introduzir DTOs para não expor a entidade `Habit` diretamente na API.

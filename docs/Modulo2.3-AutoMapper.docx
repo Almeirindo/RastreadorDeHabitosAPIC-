@@ -1,0 +1,152 @@
+Módulo 2 — Passo 3: AutoMapper
+Por que trocar o MapToDto manual?
+
+Com uma entidade só, o mapeamento manual é tranquilo. Mas pensa no Módulo 5, quando Habit tiver relacionamento com Category e HabitLog[] — cada DTO novo (lista resumida, detalhe completo, resposta de estatísticas) vai exigir escrever esse mapeamento na mão de novo. AutoMapper centraliza essa lógica em um lugar (os Profiles) e a aplica automaticamente por convenção de nomes de propriedade.
+
+Passo 1: Instalar o pacote
+powershell
+dotnet add package AutoMapper
+
+Nota: desde a versão 12+, o AutoMapper já inclui a extensão de DI (AutoMapper.Extensions.Microsoft.DependencyInjection) embutida — não precisa instalar separado.
+
+Passo 2: Criar o Mapping Profile
+
+Mapping/HabitProfile.cs:
+
+csharp
+using AutoMapper;
+using HabitTracker.Api.DTOs;
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Mapping;
+
+public class HabitProfile : Profile
+{
+    public HabitProfile()
+    {
+        // Habit -> HabitDto (saída da API)
+        CreateMap<Habit, HabitDto>();
+
+        // CreateHabitDto -> Habit (entrada, criação)
+        CreateMap<CreateHabitDto, Habit>()
+            .ForMember(dest => dest.Id, opt => opt.Ignore())
+            .ForMember(dest => dest.CreatedAt, opt => opt.Ignore())
+            .ForMember(dest => dest.IsActive, opt => opt.Ignore());
+
+        // UpdateHabitDto -> Habit (entrada, atualização)
+        CreateMap<UpdateHabitDto, Habit>()
+            .ForMember(dest => dest.Id, opt => opt.Ignore())
+            .ForMember(dest => dest.CreatedAt, opt => opt.Ignore());
+    }
+}
+
+Repare no .ForMember(..., opt => opt.Ignore()): como CreateHabitDto não tem Id, CreatedAt nem IsActive, o AutoMapper por padrão tentaria mapear e daria erro de validação de configuração. O Ignore() diz explicitamente "essa propriedade do destino não vem desse mapeamento, e tá tudo bem". Isso é mais seguro do que deixar implícito — força você a decidir conscientemente o que cada DTO alimenta.
+
+Passo 3: Registrar o AutoMapper no Program.cs
+csharp
+builder.Services.AddAutoMapper(typeof(Program).Assembly);
+
+Isso escaneia o assembly inteiro procurando classes que herdam de Profile (como HabitProfile) e registra automaticamente.
+
+Passo 4: Injetar o IMapper no Controller e remover o MapToDto
+
+Atualize Controllers/HabitsController.cs:
+
+csharp
+using Microsoft.AspNetCore.Mvc;
+using AutoMapper;
+using HabitTracker.Api.DTOs;
+using HabitTracker.Api.Models;
+using HabitTracker.Api.Repositories;
+
+namespace HabitTracker.Api.Controllers;
+
+[ApiController]
+[Route("api/[controller]")]
+public class HabitsController : ControllerBase
+{
+    private readonly IHabitRepository _repository;
+    private readonly IMapper _mapper;
+
+    public HabitsController(IHabitRepository repository, IMapper mapper)
+    {
+        _repository = repository;
+        _mapper = mapper;
+    }
+
+    // GET: api/habits
+    [HttpGet]
+    public async Task<ActionResult<IEnumerable<HabitDto>>> GetHabits()
+    {
+        var habits = await _repository.GetAllAsync();
+        return Ok(_mapper.Map<IEnumerable<HabitDto>>(habits));
+    }
+
+    // GET: api/habits/5
+    [HttpGet("{id}")]
+    public async Task<ActionResult<HabitDto>> GetHabit(int id)
+    {
+        var habit = await _repository.GetByIdAsync(id);
+
+        if (habit == null)
+            return NotFound();
+
+        return Ok(_mapper.Map<HabitDto>(habit));
+    }
+
+    // POST: api/habits
+    [HttpPost]
+    public async Task<ActionResult<HabitDto>> CreateHabit(CreateHabitDto dto)
+    {
+        var habit = _mapper.Map<Habit>(dto);
+        habit.CreatedAt = DateTime.UtcNow;
+        habit.IsActive = true;
+
+        var created = await _repository.CreateAsync(habit);
+
+        return CreatedAtAction(nameof(GetHabit), new { id = created.Id }, _mapper.Map<HabitDto>(created));
+    }
+
+    // PUT: api/habits/5
+    [HttpPut("{id}")]
+    public async Task<IActionResult> UpdateHabit(int id, UpdateHabitDto dto)
+    {
+        var habit = await _repository.GetByIdAsync(id);
+        if (habit == null)
+            return NotFound();
+
+        _mapper.Map(dto, habit); // mapeia por cima do objeto existente, preservando Id e CreatedAt
+
+        var success = await _repository.UpdateAsync(habit);
+        if (!success)
+            return NotFound();
+
+        return NoContent();
+    }
+
+    // DELETE: api/habits/5
+    [HttpDelete("{id}")]
+    public async Task<IActionResult> DeleteHabit(int id)
+    {
+        var success = await _repository.DeleteAsync(id);
+        if (!success)
+            return NotFound();
+
+        return NoContent();
+    }
+}
+
+Repare no PUT: _mapper.Map(dto, habit) — essa sobrecarga (com dois argumentos, sem tipo de retorno genérico) mapeia por cima de um objeto já existente, em vez de criar um novo. É assim que preservamos Id e CreatedAt, que não vêm do UpdateHabitDto.
+
+O MapToDto sumiu — não existe mais lógica de mapeamento espalhada pelo controller, só chamadas para _mapper.Map<T>(...).
+
+Passo 5: Rodar e testar
+powershell
+dotnet build
+dotnet run
+
+Se o build passar sem erro de configuração do AutoMapper (ele valida os mapeamentos em tempo de execução na primeira chamada, então um Ignore() esquecido apareceria como exceção ao rodar), testa de novo no Swagger:
+
+POST, GET, PUT, DELETE — tudo deve continuar funcionando exatamente como antes, só que agora sem mapeamento manual.
+
+Roda e confirma que passou. Isso fecha o Módulo 2 por completo (Repository + DTOs + AutoMapper). Quer que eu já gere o documento de resumo do Módulo 2 igual fiz no Módulo 1, ou seguimos direto para o Módulo 3: Autenticação e JWT?

@@ -1,0 +1,164 @@
+Módulo 2 — Passo 2: DTOs
+Por que DTOs?
+
+Agora mesmo, o controller recebe e devolve a entidade Habit diretamente. Isso parece inofensivo, mas cria dois problemas:
+
+Acoplamento: se você mudar o schema do banco (renomear uma coluna, por exemplo), quebra o contrato da API automaticamente — mesmo que o cliente não precisasse saber disso.
+Exposição de dados: no futuro, quando Habit tiver relacionamentos (ex: UserId, navegação para HabitLog), expor a entidade crua pode vazar dados que o cliente não deveria ver, ou causar loops de serialização.
+
+DTO (Data Transfer Object) resolve isso: é uma classe simples que representa exatamente o que entra e sai da API — nada mais, nada menos.
+
+Passo 1: Criar os DTOs
+DTOs/HabitDto.cs — o que a API devolve:
+DTOs/HabitDto.cs — o que a API devolve:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class HabitDto
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public bool IsActive { get; set; }
+}
+
+DTOs/CreateHabitDto.cs — o que o cliente envia para criar:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class CreateHabitDto
+{
+    public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
+}
+
+Note que CreateHabitDto não tem Id (gerado pelo banco), nem CreatedAt (definido pelo servidor), nem IsActive (assume true por padrão ao criar). Isso é intencional — o DTO de entrada só pede o que o cliente realmente deveria poder informar.
+
+DTOs/UpdateHabitDto.cs — o que o cliente envia para atualizar:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class UpdateHabitDto
+{
+    public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
+    public bool IsActive { get; set; }
+}
+Passo 2: Atualizar o Controller para usar Repository + DTOs
+
+Substitua todo o conteúdo de Controllers/HabitsController.cs:
+
+csharp
+using Microsoft.AspNetCore.Mvc;
+using HabitTracker.Api.DTOs;
+using HabitTracker.Api.Models;
+using HabitTracker.Api.Repositories;
+
+namespace HabitTracker.Api.Controllers;
+
+[ApiController]
+[Route("api/[controller]")]
+public class HabitsController : ControllerBase
+{
+    private readonly IHabitRepository _repository;
+
+    public HabitsController(IHabitRepository repository)
+    {
+        _repository = repository;
+    }
+
+    // GET: api/habits
+    [HttpGet]
+    public async Task<ActionResult<IEnumerable<HabitDto>>> GetHabits()
+    {
+        var habits = await _repository.GetAllAsync();
+        var dtos = habits.Select(MapToDto);
+        return Ok(dtos);
+    }
+
+    // GET: api/habits/5
+    [HttpGet("{id}")]
+    public async Task<ActionResult<HabitDto>> GetHabit(int id)
+    {
+        var habit = await _repository.GetByIdAsync(id);
+
+        if (habit == null)
+            return NotFound();
+
+        return Ok(MapToDto(habit));
+    }
+
+    // POST: api/habits
+    [HttpPost]
+    public async Task<ActionResult<HabitDto>> CreateHabit(CreateHabitDto dto)
+    {
+        var habit = new Habit
+        {
+            Name = dto.Name,
+            Description = dto.Description,
+            CreatedAt = DateTime.UtcNow,
+            IsActive = true
+        };
+
+        var created = await _repository.CreateAsync(habit);
+
+        return CreatedAtAction(nameof(GetHabit), new { id = created.Id }, MapToDto(created));
+    }
+
+    // PUT: api/habits/5
+    [HttpPut("{id}")]
+    public async Task<IActionResult> UpdateHabit(int id, UpdateHabitDto dto)
+    {
+        var habit = await _repository.GetByIdAsync(id);
+        if (habit == null)
+            return NotFound();
+
+        habit.Name = dto.Name;
+        habit.Description = dto.Description;
+        habit.IsActive = dto.IsActive;
+
+        var success = await _repository.UpdateAsync(habit);
+        if (!success)
+            return NotFound();
+
+        return NoContent();
+    }
+
+    // DELETE: api/habits/5
+    [HttpDelete("{id}")]
+    public async Task<IActionResult> DeleteHabit(int id)
+    {
+        var success = await _repository.DeleteAsync(id);
+        if (!success)
+            return NotFound();
+
+        return NoContent();
+    }
+
+    private static HabitDto MapToDto(Habit habit) => new()
+    {
+        Id = habit.Id,
+        Name = habit.Name,
+        Description = habit.Description,
+        CreatedAt = habit.CreatedAt,
+        IsActive = habit.IsActive
+    };
+}
+
+Note o método MapToDto no final — é conversão manual de Habit para HabitDto. Isso funciona bem com uma entidade simples, mas fica repetitivo conforme o projeto cresce. É exatamente o problema que o AutoMapper resolve (próximo passo do módulo).
+
+Passo 3: Rodar e testar
+powershell
+dotnet build
+dotnet run
+
+Testa de novo no Swagger:
+
+POST /api/Habits — agora só aceita name e description no corpo (não mais id, createdAt, isActive)
+GET /api/Habits — confirma que retorna os hábitos já existentes normalmente
+
+Roda esses passos e confirma que build e testes passaram. Depois disso, fecho o Módulo 2 com o AutoMapper substituindo aquele MapToDto manual — aí você vê o ganho real na prática.
