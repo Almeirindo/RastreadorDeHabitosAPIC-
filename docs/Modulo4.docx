@@ -1,0 +1,588 @@
+Modulo4 habittracker relacionamentos linq · MD
+Módulo 4 — Habit Tracker API: Relacionamentos + LINQ Avançado
+
+Pré-requisito: Módulos 1, 2 e 3 concluídos (CRUD com Repository/DTOs/AutoMapper, autenticação JWT, isolamento por usuário).
+
+Parte 1: Category (relacionamento 1-N simples)
+Passo 1: Entidade
+
+Models/Category.cs:
+
+csharp
+namespace HabitTracker.Api.Models;
+
+public class Category
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string Color { get; set; } = "#6366F1";
+
+    public int UserId { get; set; }
+    public User? User { get; set; }
+
+    public ICollection<Habit> Habits { get; set; } = new List<Habit>();
+}
+Passo 2: CategoryId (opcional) em Habit
+
+Models/Habit.cs — versão atualizada:
+
+csharp
+namespace HabitTracker.Api.Models;
+
+public class Habit
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public bool IsActive { get; set; } = true;
+
+    public int UserId { get; set; }
+    public User? User { get; set; }
+
+    public int? CategoryId { get; set; } // nullable: hábito pode não ter categoria
+    public Category? Category { get; set; }
+
+    public ICollection<HabitLog> Logs { get; set; } = new List<HabitLog>();
+}
+Passo 3: AppDbContext — DbSets e configuração de relacionamento
+csharp
+public DbSet<Category> Categories => Set<Category>();
+public DbSet<HabitLog> HabitLogs => Set<HabitLog>();
+
+protected override void OnModelCreating(ModelBuilder modelBuilder)
+{
+    modelBuilder.Entity<User>()
+        .ToTable("Users")
+        .HasIndex(u => u.Email)
+        .IsUnique();
+
+    modelBuilder.Entity<Habit>()
+        .HasOne(h => h.Category)
+        .WithMany(c => c.Habits)
+        .HasForeignKey(h => h.CategoryId)
+        .OnDelete(DeleteBehavior.SetNull);
+
+    modelBuilder.Entity<HabitLog>()
+        .HasIndex(hl => new { hl.HabitId, hl.Date })
+        .IsUnique();
+
+    modelBuilder.Entity<HabitLog>()
+        .HasOne(hl => hl.Habit)
+        .WithMany(h => h.Logs)
+        .HasForeignKey(hl => hl.HabitId)
+        .OnDelete(DeleteBehavior.Cascade);
+}
+
+Decisões de modelagem importantes:
+
+CategoryId é int? — categoria é opcional, um hábito pode existir sem uma.
+OnDelete(DeleteBehavior.SetNull) em Category → Habit: apagar uma categoria não deve destruir os hábitos, só desvincular.
+OnDelete(DeleteBehavior.Cascade) em Habit → HabitLog: um log sem o hábito associado não tem sentido, então é apagado junto.
+Índice único composto (HabitId, Date): impede duas conclusões registradas no mesmo dia para o mesmo hábito.
+Passo 4: DTOs
+
+DTOs/CategoryDto.cs:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class CategoryDto
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string Color { get; set; } = string.Empty;
+}
+
+DTOs/CreateCategoryDto.cs:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class CreateCategoryDto
+{
+    public string Name { get; set; } = string.Empty;
+    public string Color { get; set; } = "#6366F1";
+}
+
+DTOs/HabitDto.cs — atualizado com categoria:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class HabitDto
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
+    public DateTime CreatedAt { get; set; }
+    public bool IsActive { get; set; }
+    public int? CategoryId { get; set; }
+    public string? CategoryName { get; set; }
+}
+
+CreateHabitDto e UpdateHabitDto ganham o campo CategoryId (int?).
+
+Passo 5: AutoMapper — projeção de CategoryName
+
+Mapping/HabitProfile.cs:
+
+csharp
+CreateMap<Habit, HabitDto>()
+    .ForMember(dest => dest.CategoryName, opt => opt.MapFrom(src => src.Category != null ? src.Category.Name : null));
+
+CreateMap<Category, CategoryDto>();
+CreateMap<CreateCategoryDto, Category>();
+Passo 6: Repositório — Include para carregar relacionamentos
+
+Repositories/HabitRepository.cs completo:
+
+csharp
+using Microsoft.EntityFrameworkCore;
+using HabitTracker.Api.Data;
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Repositories;
+
+public class HabitRepository : IHabitRepository
+{
+    private readonly AppDbContext _context;
+
+    public HabitRepository(AppDbContext context)
+    {
+        _context = context;
+    }
+
+    public async Task<IEnumerable<Habit>> GetAllAsync()
+        => await _context.Habits.Include(h => h.Category).ToListAsync();
+
+    public async Task<IEnumerable<Habit>> GetAllByUserIdAsync(int userId)
+        => await _context.Habits
+            .Include(h => h.Category)
+            .Where(h => h.UserId == userId)
+            .ToListAsync();
+
+    public async Task<Habit?> GetByIdAsync(int id)
+        => await _context.Habits
+            .Include(h => h.Category)
+            .FirstOrDefaultAsync(h => h.Id == id);
+
+    public async Task<Habit> CreateAsync(Habit habit)
+    {
+        _context.Habits.Add(habit);
+        await _context.SaveChangesAsync();
+        return habit;
+    }
+
+    public async Task<bool> UpdateAsync(Habit habit)
+    {
+        _context.Entry(habit).State = EntityState.Modified;
+        try
+        {
+            await _context.SaveChangesAsync();
+            return true;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            if (!await ExistsAsync(habit.Id))
+                return false;
+            throw;
+        }
+    }
+
+    public async Task<bool> DeleteAsync(int id)
+    {
+        var habit = await _context.Habits.FindAsync(id);
+        if (habit == null) return false;
+
+        _context.Habits.Remove(habit);
+        await _context.SaveChangesAsync();
+        return true;
+    }
+
+    public async Task<bool> ExistsAsync(int id)
+        => await _context.Habits.AnyAsync(h => h.Id == id);
+}
+
+Ponto técnico chave: FindAsync não suporta .Include() — ele busca só pela chave primária, sem montar relacionamentos. Por isso GetByIdAsync usa FirstOrDefaultAsync em vez de FindAsync sempre que dados relacionados (Category) forem necessários.
+
+Passo 7: Migration
+powershell
+dotnet ef migrations add AddCategoryAndHabitLog
+dotnet ef database update
+Parte 2: HabitLog (registro diário de conclusão)
+Entidade
+
+Models/HabitLog.cs:
+
+csharp
+namespace HabitTracker.Api.Models;
+
+public class HabitLog
+{
+    public int Id { get; set; }
+    public DateOnly Date { get; set; }
+    public bool Completed { get; set; } = true;
+
+    public int HabitId { get; set; }
+    public Habit? Habit { get; set; }
+}
+DTOs
+
+DTOs/CreateHabitLogDto.cs:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class CreateHabitLogDto
+{
+    public DateOnly Date { get; set; }
+}
+
+DTOs/HabitLogDto.cs:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class HabitLogDto
+{
+    public int Id { get; set; }
+    public DateOnly Date { get; set; }
+    public bool Completed { get; set; }
+}
+
+Mapeamento (HabitProfile.cs): CreateMap<HabitLog, HabitLogDto>();
+
+CategoriesController
+
+Controllers/CategoriesController.cs:
+
+csharp
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.EntityFrameworkCore;
+using AutoMapper;
+using System.IdentityModel.Tokens.Jwt;
+using HabitTracker.Api.Data;
+using HabitTracker.Api.DTOs;
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Controllers;
+
+[ApiController]
+[Route("api/[controller]")]
+[Authorize]
+public class CategoriesController : ControllerBase
+{
+    private readonly AppDbContext _context;
+    private readonly IMapper _mapper;
+
+    public CategoriesController(AppDbContext context, IMapper mapper)
+    {
+        _context = context;
+        _mapper = mapper;
+    }
+
+    private int GetCurrentUserId()
+        => int.Parse(User.FindFirst(JwtRegisteredClaimNames.Sub)!.Value);
+
+    [HttpGet]
+    public async Task<ActionResult<IEnumerable<CategoryDto>>> GetCategories()
+    {
+        var userId = GetCurrentUserId();
+        var categories = await _context.Categories.Where(c => c.UserId == userId).ToListAsync();
+        return Ok(_mapper.Map<IEnumerable<CategoryDto>>(categories));
+    }
+
+    [HttpPost]
+    public async Task<ActionResult<CategoryDto>> CreateCategory(CreateCategoryDto dto)
+    {
+        var category = _mapper.Map<Category>(dto);
+        category.UserId = GetCurrentUserId();
+
+        _context.Categories.Add(category);
+        await _context.SaveChangesAsync();
+
+        return Ok(_mapper.Map<CategoryDto>(category));
+    }
+
+    [HttpDelete("{id}")]
+    public async Task<IActionResult> DeleteCategory(int id)
+    {
+        var category = await _context.Categories.FindAsync(id);
+        if (category == null || category.UserId != GetCurrentUserId())
+            return NotFound();
+
+        _context.Categories.Remove(category);
+        await _context.SaveChangesAsync();
+        return NoContent();
+    }
+}
+
+Categoria usa AppDbContext direto, sem Repository — escolha deliberada: nem toda entidade precisa do mesmo nível de abstração. Repository Pattern se justifica onde há complexidade real de acesso a dados; para CRUD simples como este, o custo de mais uma camada não compensa.
+
+HabitLogsController (rota aninhada)
+
+Controllers/HabitLogsController.cs:
+
+csharp
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.EntityFrameworkCore;
+using AutoMapper;
+using System.IdentityModel.Tokens.Jwt;
+using HabitTracker.Api.Data;
+using HabitTracker.Api.DTOs;
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Controllers;
+
+[ApiController]
+[Route("api/habits/{habitId}/logs")]
+[Authorize]
+public class HabitLogsController : ControllerBase
+{
+    private readonly AppDbContext _context;
+    private readonly IMapper _mapper;
+
+    public HabitLogsController(AppDbContext context, IMapper mapper)
+    {
+        _context = context;
+        _mapper = mapper;
+    }
+
+    private int GetCurrentUserId()
+        => int.Parse(User.FindFirst(JwtRegisteredClaimNames.Sub)!.Value);
+
+    private async Task<Habit?> GetOwnedHabitAsync(int habitId)
+    {
+        var habit = await _context.Habits.FindAsync(habitId);
+        if (habit == null || habit.UserId != GetCurrentUserId())
+            return null;
+        return habit;
+    }
+
+    [HttpGet]
+    public async Task<ActionResult<IEnumerable<HabitLogDto>>> GetLogs(int habitId)
+    {
+        var habit = await GetOwnedHabitAsync(habitId);
+        if (habit == null) return NotFound();
+
+        var logs = await _context.HabitLogs
+            .Where(l => l.HabitId == habitId)
+            .OrderByDescending(l => l.Date)
+            .ToListAsync();
+
+        return Ok(_mapper.Map<IEnumerable<HabitLogDto>>(logs));
+    }
+
+    [HttpPost]
+    public async Task<ActionResult<HabitLogDto>> CreateLog(int habitId, CreateHabitLogDto dto)
+    {
+        var habit = await GetOwnedHabitAsync(habitId);
+        if (habit == null) return NotFound();
+
+        var alreadyExists = await _context.HabitLogs
+            .AnyAsync(l => l.HabitId == habitId && l.Date == dto.Date);
+
+        if (alreadyExists)
+            return Conflict(new { message = "Este hábito já foi registrado nesta data." });
+
+        var log = new HabitLog { HabitId = habitId, Date = dto.Date, Completed = true };
+
+        _context.HabitLogs.Add(log);
+        await _context.SaveChangesAsync();
+
+        return Ok(_mapper.Map<HabitLogDto>(log));
+    }
+
+    [HttpDelete("{logId}")]
+    public async Task<IActionResult> DeleteLog(int habitId, int logId)
+    {
+        var habit = await GetOwnedHabitAsync(habitId);
+        if (habit == null) return NotFound();
+
+        var log = await _context.HabitLogs.FirstOrDefaultAsync(l => l.Id == logId && l.HabitId == habitId);
+        if (log == null) return NotFound();
+
+        _context.HabitLogs.Remove(log);
+        await _context.SaveChangesAsync();
+        return NoContent();
+    }
+}
+Parte 3: Estatísticas com LINQ Avançado
+DTO
+
+DTOs/HabitStatsDto.cs:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class HabitStatsDto
+{
+    public int HabitId { get; set; }
+    public string HabitName { get; set; } = string.Empty;
+    public int CurrentStreak { get; set; }
+    public int LongestStreak { get; set; }
+    public int TotalCompletions { get; set; }
+    public double CompletionRateLast30Days { get; set; }
+}
+Serviço de cálculo
+
+Services/IHabitStatsService.cs:
+
+csharp
+using HabitTracker.Api.DTOs;
+
+namespace HabitTracker.Api.Services;
+
+public interface IHabitStatsService
+{
+    Task<HabitStatsDto?> GetStatsAsync(int habitId, int userId);
+}
+
+Services/HabitStatsService.cs:
+
+csharp
+using Microsoft.EntityFrameworkCore;
+using HabitTracker.Api.Data;
+using HabitTracker.Api.DTOs;
+
+namespace HabitTracker.Api.Services;
+
+public class HabitStatsService : IHabitStatsService
+{
+    private readonly AppDbContext _context;
+
+    public HabitStatsService(AppDbContext context)
+    {
+        _context = context;
+    }
+
+    public async Task<HabitStatsDto?> GetStatsAsync(int habitId, int userId)
+    {
+        var habit = await _context.Habits.FirstOrDefaultAsync(h => h.Id == habitId && h.UserId == userId);
+        if (habit == null) return null;
+
+        var completedDates = await _context.HabitLogs
+            .Where(l => l.HabitId == habitId && l.Completed)
+            .OrderBy(l => l.Date)
+            .Select(l => l.Date)
+            .ToListAsync();
+
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+
+        return new HabitStatsDto
+        {
+            HabitId = habit.Id,
+            HabitName = habit.Name,
+            CurrentStreak = CalculateCurrentStreak(completedDates, today),
+            LongestStreak = CalculateLongestStreak(completedDates),
+            TotalCompletions = completedDates.Count,
+            CompletionRateLast30Days = CalculateCompletionRate(completedDates, today, days: 30)
+        };
+    }
+
+    private static int CalculateCurrentStreak(List<DateOnly> completedDates, DateOnly today)
+    {
+        var dateSet = completedDates.ToHashSet();
+        var cursor = dateSet.Contains(today) ? today : today.AddDays(-1);
+
+        if (!dateSet.Contains(cursor)) return 0;
+
+        var streak = 0;
+        while (dateSet.Contains(cursor))
+        {
+            streak++;
+            cursor = cursor.AddDays(-1);
+        }
+        return streak;
+    }
+
+    private static int CalculateLongestStreak(List<DateOnly> completedDates)
+    {
+        if (completedDates.Count == 0) return 0;
+
+        var longest = 1;
+        var current = 1;
+
+        for (int i = 1; i < completedDates.Count; i++)
+        {
+            var gap = completedDates[i].DayNumber - completedDates[i - 1].DayNumber;
+
+            if (gap == 1)
+            {
+                current++;
+                longest = Math.Max(longest, current);
+            }
+            else if (gap > 1)
+            {
+                current = 1;
+            }
+        }
+        return longest;
+    }
+
+    private static double CalculateCompletionRate(List<DateOnly> completedDates, DateOnly today, int days)
+    {
+        var windowStart = today.AddDays(-(days - 1));
+        var dateSet = completedDates.ToHashSet();
+
+        var completedInWindow = Enumerable.Range(0, days)
+            .Select(offset => windowStart.AddDays(offset))
+            .Count(date => dateSet.Contains(date));
+
+        return Math.Round((double)completedInWindow / days * 100, 1);
+    }
+}
+
+Raciocínio de cada cálculo:
+
+CalculateCurrentStreak: usa HashSet<DateOnly> (lookup O(1)) e anda pra trás a partir de hoje (ou ontem, se hoje ainda não foi marcado), contando dias consecutivos até achar uma lacuna.
+CalculateLongestStreak: percorre a lista ordenada comparando DayNumber (inteiro que representa a data) de dias consecutivos — quando a diferença é 1, a sequência continua; maior que 1, reinicia.
+CalculateCompletionRate: gera as N datas da janela com Enumerable.Range + Select, conta quantas estão no conjunto de dias concluídos.
+Registro do serviço
+
+Program.cs:
+
+csharp
+builder.Services.AddScoped<IHabitStatsService, HabitStatsService>();
+Endpoint no HabitsController
+csharp
+private readonly IHabitStatsService _statsService;
+
+public HabitsController(IHabitRepository repository, IMapper mapper, IHabitStatsService statsService)
+{
+    _repository = repository;
+    _mapper = mapper;
+    _statsService = statsService;
+}
+
+[HttpGet("{id}/stats")]
+public async Task<ActionResult<HabitStatsDto>> GetStats(int id)
+{
+    var stats = await _statsService.GetStatsAsync(id, GetCurrentUserId());
+    if (stats == null) return NotFound();
+
+    return Ok(stats);
+}
+Resultado do Módulo 4
+✅ Category com relacionamento opcional a Habit (SetNull ao deletar)
+✅ HabitLog com relacionamento obrigatório a Habit (Cascade ao deletar) e constraint de unicidade por dia
+✅ CategoriesController e HabitLogsController (rota aninhada api/habits/{habitId}/logs)
+✅ Serviço dedicado de estatísticas (HabitStatsService) com LINQ avançado: streak atual, streak mais longo, total de conclusões, taxa de conclusão em 30 dias
+✅ Endpoint GET /api/habits/{id}/stats testado e validado
+Pontos de atenção / troubleshooting
+Problema	Causa	Solução
+CS0246: HabitLog não encontrado	Entidade referenciada em Habit.Logs antes de HabitLog.cs existir	Criar a classe antes de referenciá-la
+CS0535 / CS0111 no repositório	Método duplicado e método da interface removido acidentalmente ao colar código novo	Reescrever o arquivo inteiro comparando com a interface
+insert or update... violates foreign key constraint ao rodar database update	Coluna NOT NULL com default fixo (0) não correspondendo a nenhum registro existente (UserId = 0 não existe)	Em dados de teste: dotnet ef database drop + database update para reaplicar tudo do zero, sem dados órfãos
+CS0246: HabitStatsDto não encontrado (em 3 arquivos)	Arquivo DTOs/HabitStatsDto.cs ausente ou em namespace errado	Criar o arquivo corretamente em DTOs/, com namespace HabitTracker.Api.DTOs;
+Dois construtores na mesma classe (HabitsController)	Edição incremental colou um construtor novo sem remover o antigo	Reescrever o arquivo com um único construtor, todos os campos inicializados
+CS0105: using duplicado no Program.cs	Mesmo namespace importado duas vezes	Remover a linha repetida (é só warning, não impede build)
+Próximo módulo
+
+Com o backend do Habit Tracker funcionalmente completo (CRUD, autenticação, relacionamentos, LINQ de estatísticas), os próximos caminhos naturais são:
+
+Conectar o frontend em Next.js ao que está pronto (login, CRUD protegido, dashboard de estatísticas)
+Ou iniciar o Projeto 2, focado em upload/manipulação de imagens e relatórios em Excel — tópicos ainda não cobertos
