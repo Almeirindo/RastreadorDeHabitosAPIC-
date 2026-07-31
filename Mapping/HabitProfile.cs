@@ -9,8 +9,11 @@ public class HabitProfile : Profile
     public HabitProfile()
     {
         // Habit -> HabitDto (saída da API)
-        CreateMap<Habit, HabitDto>();
-
+           CreateMap<Habit, HabitDto>()
+            .ForMember(dest => dest.CategoryName, opt => opt.MapFrom(src => src.Category != null ? src.Category.Name : null));
+            CreateMap<Category, CategoryDto>();
+            CreateMap<CreateCategoryDto, Category>();
+            CreateMap<HabitLog, HabitLogDto>();
         // CreateHabitDto -> Habit (entrada, criação)
         CreateMap<CreateHabitDto, Habit>()
             .ForMember(dest => dest.Id, opt => opt.Ignore())
@@ -21,5 +24,7 @@ public class HabitProfile : Profile
         CreateMap<UpdateHabitDto, Habit>()
             .ForMember(dest => dest.Id, opt => opt.Ignore())
             .ForMember(dest => dest.CreatedAt, opt => opt.Ignore());
+            
+     
     }
 }

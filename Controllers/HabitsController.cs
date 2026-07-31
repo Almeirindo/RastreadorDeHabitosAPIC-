@@ -1,67 +1,75 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Authorization;
 using AutoMapper;
+using System.IdentityModel.Tokens.Jwt;
 using HabitTracker.Api.DTOs;
 using HabitTracker.Api.Models;
 using HabitTracker.Api.Repositories;
-
+using HabitTracker.Api.Services;
 
 namespace HabitTracker.Api.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[Authorize]
 public class HabitsController : ControllerBase
 {
     private readonly IHabitRepository _repository;
     private readonly IMapper _mapper;
+    private readonly IHabitStatsService _statsService;
 
-    public HabitsController(IHabitRepository repository, IMapper mapper)
+    public HabitsController(IHabitRepository repository, IMapper mapper, IHabitStatsService statsService)
     {
         _repository = repository;
         _mapper = mapper;
+        _statsService = statsService;
     }
 
-    // GET: api/habits
+    private int GetCurrentUserId()
+    {
+        var userIdClaim = User.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+        return int.Parse(userIdClaim!);
+    }
+
     [HttpGet]
     public async Task<ActionResult<IEnumerable<HabitDto>>> GetHabits()
     {
-        var habits = await _repository.GetAllAsync();
+        var userId = GetCurrentUserId();
+        var habits = await _repository.GetAllByUserIdAsync(userId);
         return Ok(_mapper.Map<IEnumerable<HabitDto>>(habits));
     }
 
-    // GET: api/habits/5
     [HttpGet("{id}")]
     public async Task<ActionResult<HabitDto>> GetHabit(int id)
     {
         var habit = await _repository.GetByIdAsync(id);
-
-        if (habit == null)
+        if (habit == null || habit.UserId != GetCurrentUserId())
             return NotFound();
 
         return Ok(_mapper.Map<HabitDto>(habit));
     }
 
-    // POST: api/habits
     [HttpPost]
     public async Task<ActionResult<HabitDto>> CreateHabit(CreateHabitDto dto)
     {
         var habit = _mapper.Map<Habit>(dto);
         habit.CreatedAt = DateTime.UtcNow;
         habit.IsActive = true;
+        habit.UserId = GetCurrentUserId();
 
         var created = await _repository.CreateAsync(habit);
 
         return CreatedAtAction(nameof(GetHabit), new { id = created.Id }, _mapper.Map<HabitDto>(created));
     }
 
-    // PUT: api/habits/5
     [HttpPut("{id}")]
     public async Task<IActionResult> UpdateHabit(int id, UpdateHabitDto dto)
     {
         var habit = await _repository.GetByIdAsync(id);
-        if (habit == null)
+        if (habit == null || habit.UserId != GetCurrentUserId())
             return NotFound();
 
-        _mapper.Map(dto, habit); // mapeia por cima do objeto existente, preservando Id e CreatedAt
+        _mapper.Map(dto, habit);
 
         var success = await _repository.UpdateAsync(habit);
         if (!success)
@@ -70,14 +78,24 @@ public class HabitsController : ControllerBase
         return NoContent();
     }
 
-    // DELETE: api/habits/5
     [HttpDelete("{id}")]
     public async Task<IActionResult> DeleteHabit(int id)
     {
-        var success = await _repository.DeleteAsync(id);
-        if (!success)
+        var habit = await _repository.GetByIdAsync(id);
+        if (habit == null || habit.UserId != GetCurrentUserId())
             return NotFound();
 
+        await _repository.DeleteAsync(id);
         return NoContent();
+    }
+
+    [HttpGet("{id}/stats")]
+    public async Task<ActionResult<HabitStatsDto>> GetStats(int id)
+    {
+        var stats = await _statsService.GetStatsAsync(id, GetCurrentUserId());
+        if (stats == null)
+            return NotFound();
+
+        return Ok(stats);
     }
 }

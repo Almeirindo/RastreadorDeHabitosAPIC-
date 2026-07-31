@@ -10,4 +10,5 @@ public interface IHabitRepository
     Task<bool> UpdateAsync(Habit habit);
     Task<bool> DeleteAsync(int id);
      Task<bool> ExistsAsync(int id);
+     Task<IEnumerable<Habit>> GetAllByUserIdAsync(int userId);
 }

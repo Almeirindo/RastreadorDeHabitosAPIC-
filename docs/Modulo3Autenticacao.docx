@@ -1,0 +1,476 @@
+Módulo 3 — Habit Tracker API: Autenticação, JWT e Segurança por Usuário
+
+Pré-requisito: Módulos 1 e 2 concluídos (CRUD de Habits com Repository, DTOs e AutoMapper funcionando).
+
+Parte 1: Entidade User e persistência
+Passo 1: Instalar pacotes
+powershell
+dotnet add package Microsoft.AspNetCore.Authentication.JwtBearer
+dotnet add package BCrypt.Net-Next
+JwtBearer — middleware de autenticação via token JWT.
+BCrypt.Net-Next — hash de senha seguro (nunca guardar senha em texto puro).
+Passo 2: Entidade User (com Nome, Data de Nascimento e Idade calculada)
+
+Models/User.cs:
+
+csharp
+using System.ComponentModel.DataAnnotations.Schema;
+
+namespace HabitTracker.Api.Models;
+
+public class User
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string Email { get; set; } = string.Empty;
+    public string PasswordHash { get; set; } = string.Empty;
+    public DateOnly DateOfBirth { get; set; }
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+
+    [NotMapped]
+    public int Age
+    {
+        get
+        {
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var age = today.Year - DateOfBirth.Year;
+
+            if (DateOfBirth > today.AddYears(-age))
+                age--;
+
+            return age;
+        }
+    }
+}
+
+Age é calculada dinamicamente ([NotMapped], ignorada pelo EF) em vez de armazenada — idade muda todo ano, então nunca deve ser uma coluna fixa no banco.
+
+Passo 3: Registrar DbSet<User> e fixar nome da tabela
+
+Data/AppDbContext.cs:
+
+csharp
+using Microsoft.EntityFrameworkCore;
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Data;
+
+public class AppDbContext : DbContext
+{
+    public AppDbContext(DbContextOptions<AppDbContext> options) : base(options) { }
+
+    public DbSet<Habit> Habits => Set<Habit>();
+    public DbSet<User> Users => Set<User>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.Entity<User>()
+            .ToTable("Users")
+            .HasIndex(u => u.Email)
+            .IsUnique();
+    }
+}
+
+.ToTable("Users") fixa explicitamente o nome da tabela — evita ambiguidade de convenção de pluralização do EF Core (foi a causa de um bug real neste módulo: a tabela nasceu como "User" no singular até isso ser corrigido).
+
+Passo 4: DTOs de autenticação
+
+DTOs/RegisterDto.cs:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class RegisterDto
+{
+    public string Name { get; set; } = string.Empty;
+    public string Email { get; set; } = string.Empty;
+    public string Password { get; set; } = string.Empty;
+    public DateOnly DateOfBirth { get; set; }
+}
+
+DTOs/LoginDto.cs:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class LoginDto
+{
+    public string Email { get; set; } = string.Empty;
+    public string Password { get; set; } = string.Empty;
+}
+
+DTOs/AuthResponseDto.cs:
+
+csharp
+namespace HabitTracker.Api.DTOs;
+
+public class AuthResponseDto
+{
+    public string Token { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string Email { get; set; } = string.Empty;
+    public int Age { get; set; }
+}
+Passo 5: Migrations
+powershell
+dotnet ef migrations add AddUsers
+dotnet ef database update
+Parte 2: Geração do Token JWT
+Passo 1: Configuração no appsettings.json
+json
+{
+  "Jwt": {
+    "Key": "uma-chave-secreta-bem-longa-e-aleatoria-troque-isso-depois-32chars+",
+    "Issuer": "HabitTrackerApi",
+    "Audience": "HabitTrackerClient",
+    "ExpiresInMinutes": 60
+  }
+}
+
+A Key precisa ter pelo menos 32 caracteres (256 bits) para HMAC-SHA256. Em produção, nunca deixar isso versionado no Git — usar variáveis de ambiente ou cofre de segredos.
+
+Passo 2: TokenService
+
+Services/ITokenService.cs:
+
+csharp
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Services;
+
+public interface ITokenService
+{
+    string GenerateToken(User user);
+}
+
+Services/TokenService.cs:
+
+csharp
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
+using System.Text;
+using Microsoft.IdentityModel.Tokens;
+using HabitTracker.Api.Models;
+
+namespace HabitTracker.Api.Services;
+
+public class TokenService : ITokenService
+{
+    private readonly IConfiguration _configuration;
+
+    public TokenService(IConfiguration configuration)
+    {
+        _configuration = configuration;
+    }
+
+    public string GenerateToken(User user)
+    {
+        var jwtSettings = _configuration.GetSection("Jwt");
+        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSettings["Key"]!));
+        var credentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);
+
+        var claims = new[]
+        {
+            new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
+            new Claim(JwtRegisteredClaimNames.Email, user.Email),
+            new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
+        };
+
+        var token = new JwtSecurityToken(
+            issuer: jwtSettings["Issuer"],
+            audience: jwtSettings["Audience"],
+            claims: claims,
+            expires: DateTime.UtcNow.AddMinutes(double.Parse(jwtSettings["ExpiresInMinutes"]!)),
+            signingCredentials: credentials
+        );
+
+        return new JwtSecurityTokenHandler().WriteToken(token);
+    }
+}
+
+O claim Sub guarda o UserId — é lido depois para saber quem é o usuário autenticado em cada requisição.
+
+Passo 3: Registrar no Program.cs
+csharp
+builder.Services.AddScoped<ITokenService, TokenService>();
+Parte 3: AuthController (registro + login)
+
+Controllers/AuthController.cs:
+
+csharp
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using HabitTracker.Api.Data;
+using HabitTracker.Api.DTOs;
+using HabitTracker.Api.Models;
+using HabitTracker.Api.Services;
+
+namespace HabitTracker.Api.Controllers;
+
+[ApiController]
+[Route("api/[controller]")]
+public class AuthController : ControllerBase
+{
+    private readonly AppDbContext _context;
+    private readonly ITokenService _tokenService;
+
+    public AuthController(AppDbContext context, ITokenService tokenService)
+    {
+        _context = context;
+        _tokenService = tokenService;
+    }
+
+    [HttpPost("register")]
+    public async Task<ActionResult<AuthResponseDto>> Register(RegisterDto dto)
+    {
+        var emailExists = await _context.Users.AnyAsync(u => u.Email == dto.Email);
+        if (emailExists)
+            return Conflict(new { message = "Este e-mail já está cadastrado." });
+
+        var user = new User
+        {
+            Name = dto.Name,
+            Email = dto.Email,
+            PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.Password),
+            DateOfBirth = dto.DateOfBirth,
+            CreatedAt = DateTime.UtcNow
+        };
+
+        _context.Users.Add(user);
+        await _context.SaveChangesAsync();
+
+        var token = _tokenService.GenerateToken(user);
+
+        return Ok(new AuthResponseDto { Token = token, Name = user.Name, Email = user.Email, Age = user.Age });
+    }
+
+    [HttpPost("login")]
+    public async Task<ActionResult<AuthResponseDto>> Login(LoginDto dto)
+    {
+        var user = await _context.Users.FirstOrDefaultAsync(u => u.Email == dto.Email);
+
+        if (user == null || !BCrypt.Net.BCrypt.Verify(dto.Password, user.PasswordHash))
+            return Unauthorized(new { message = "E-mail ou senha inválidos." });
+
+        var token = _tokenService.GenerateToken(user);
+
+        return Ok(new AuthResponseDto { Token = token, Name = user.Name, Email = user.Email, Age = user.Age });
+    }
+}
+
+Pontos de segurança importantes:
+
+BCrypt.HashPassword — hash com salt embutido automaticamente.
+Mensagem genérica no login (não diferencia "e-mail não encontrado" de "senha errada") — evita enumeration attack.
+Parte 4: Middleware de autenticação JWT
+
+Program.cs — adicionar using e configuração:
+
+csharp
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+using System.Text;
+
+var jwtSettings = builder.Configuration.GetSection("Jwt");
+var key = Encoding.UTF8.GetBytes(jwtSettings["Key"]!);
+
+builder.Services.AddAuthentication(options =>
+{
+    options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
+    options.DefaultChallengeScheme = JwtBearerDefaults.AuthenticationScheme;
+})
+.AddJwtBearer(options =>
+{
+    options.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidateIssuer = true,
+        ValidateAudience = true,
+        ValidateLifetime = true,
+        ValidateIssuerSigningKey = true,
+        ValidIssuer = jwtSettings["Issuer"],
+        ValidAudience = jwtSettings["Audience"],
+        IssuerSigningKey = new SymmetricSecurityKey(key)
+    };
+});
+
+builder.Services.AddAuthorization();
+
+No pipeline HTTP — ordem importa, UseAuthentication sempre antes de UseAuthorization:
+
+csharp
+app.UseHttpsRedirection();
+
+app.UseAuthentication();
+app.UseAuthorization();
+
+app.MapControllers();
+Parte 5: Vincular Habit ao usuário e proteger o controller
+Passo 1: UserId na entidade Habit
+
+Models/Habit.cs:
+
+csharp
+namespace HabitTracker.Api.Models;
+
+public class Habit
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string? Description { get; set; }
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public bool IsActive { get; set; } = true;
+
+    public int UserId { get; set; }
+    public User? User { get; set; }
+}
+Passo 2: Migration
+powershell
+dotnet ef migrations add AddUserIdToHabit
+dotnet ef database drop
+dotnet ef database update
+
+database drop foi usado aqui por serem dados de teste sem valor real. Em projeto com dados reais, a abordagem correta é definir um valor default para a coluna NOT NULL na migration, em vez de apagar o banco.
+
+Passo 3: Repositório — filtrar por usuário
+
+Repositories/IHabitRepository.cs — adicionar:
+
+csharp
+Task<IEnumerable<Habit>> GetAllByUserIdAsync(int userId);
+
+Repositories/HabitRepository.cs — adicionar:
+
+csharp
+public async Task<IEnumerable<Habit>> GetAllByUserIdAsync(int userId)
+    => await _context.Habits.Where(h => h.UserId == userId).ToListAsync();
+Passo 4: HabitsController protegido, com checagem de dono
+
+Controllers/HabitsController.cs completo:
+
+csharp
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Authorization;
+using AutoMapper;
+using System.Security.Claims;
+using System.IdentityModel.Tokens.Jwt;
+using HabitTracker.Api.DTOs;
+using HabitTracker.Api.Models;
+using HabitTracker.Api.Repositories;
+
+namespace HabitTracker.Api.Controllers;
+
+[ApiController]
+[Route("api/[controller]")]
+[Authorize]
+public class HabitsController : ControllerBase
+{
+    private readonly IHabitRepository _repository;
+    private readonly IMapper _mapper;
+
+    public HabitsController(IHabitRepository repository, IMapper mapper)
+    {
+        _repository = repository;
+        _mapper = mapper;
+    }
+
+    private int GetCurrentUserId()
+    {
+        var userIdClaim = User.FindFirst(JwtRegisteredClaimNames.Sub)?.Value;
+        return int.Parse(userIdClaim!);
+    }
+
+    [HttpGet]
+    public async Task<ActionResult<IEnumerable<HabitDto>>> GetHabits()
+    {
+        var userId = GetCurrentUserId();
+        var habits = await _repository.GetAllByUserIdAsync(userId);
+        return Ok(_mapper.Map<IEnumerable<HabitDto>>(habits));
+    }
+
+    [HttpGet("{id}")]
+    public async Task<ActionResult<HabitDto>> GetHabit(int id)
+    {
+        var habit = await _repository.GetByIdAsync(id);
+        if (habit == null || habit.UserId != GetCurrentUserId())
+            return NotFound();
+
+        return Ok(_mapper.Map<HabitDto>(habit));
+    }
+
+    [HttpPost]
+    public async Task<ActionResult<HabitDto>> CreateHabit(CreateHabitDto dto)
+    {
+        var habit = _mapper.Map<Habit>(dto);
+        habit.CreatedAt = DateTime.UtcNow;
+        habit.IsActive = true;
+        habit.UserId = GetCurrentUserId();
+
+        var created = await _repository.CreateAsync(habit);
+
+        return CreatedAtAction(nameof(GetHabit), new { id = created.Id }, _mapper.Map<HabitDto>(created));
+    }
+
+    [HttpPut("{id}")]
+    public async Task<IActionResult> UpdateHabit(int id, UpdateHabitDto dto)
+    {
+        var habit = await _repository.GetByIdAsync(id);
+        if (habit == null || habit.UserId != GetCurrentUserId())
+            return NotFound();
+
+        _mapper.Map(dto, habit);
+
+        var success = await _repository.UpdateAsync(habit);
+        if (!success)
+            return NotFound();
+
+        return NoContent();
+    }
+
+    [HttpDelete("{id}")]
+    public async Task<IActionResult> DeleteHabit(int id)
+    {
+        var habit = await _repository.GetByIdAsync(id);
+        if (habit == null || habit.UserId != GetCurrentUserId())
+            return NotFound();
+
+        await _repository.DeleteAsync(id);
+        return NoContent();
+    }
+}
+
+Decisão de segurança: retornar 404 NotFound (não 403 Forbidden) quando o hábito existe mas pertence a outro usuário. 403 confirmaria a existência do recurso; 404 é indistinguível de "não existe", evitando reconhecimento de IDs válidos por terceiros.
+
+Parte 6: Testando com Thunder Client (VS Code)
+Instalar a extensão Thunder Client no VS Code
+Criar uma Collection HabitTracker
+Criar um Environment Local para guardar variáveis (tokenA, tokenB)
+Se der erro de certificado SSL: Settings do Thunder Client → desmarcar SSL Certificate Verification
+
+Roteiro de teste do isolamento por usuário:
+
+Passo	Requisição	Resultado esperado
+1	POST /api/auth/register (Usuário A)	200 OK, token retornado
+2	POST /api/Habits com Authorization: Bearer {{tokenA}}	201 Created, anota o id
+3	POST /api/auth/register (Usuário B)	200 OK, token retornado
+4	GET /api/Habits/{id do hábito de A} com Bearer {{tokenB}}	404 Not Found
+5	PUT e DELETE no mesmo id, com Bearer {{tokenB}}	404 Not Found em ambos
+6	GET /api/Habits/{id} com Bearer {{tokenA}} (dono)	200 OK, hábito retornado
+7	GET /api/Habits sem header Authorization	401 Unauthorized
+Resultado do Módulo 3
+✅ Entidade User com Name, Email, PasswordHash, DateOfBirth e Age calculada dinamicamente
+✅ Registro com hash de senha (BCrypt) e checagem de e-mail duplicado
+✅ Login com validação de credenciais e geração de JWT
+✅ Middleware de autenticação JWT configurado (UseAuthentication antes de UseAuthorization)
+✅ HabitsController protegido com [Authorize]
+✅ Cada Habit vinculado a um UserId; isolamento de dados por usuário
+✅ Checagem de propriedade (dono) em GET/{id}, PUT e DELETE, retornando 404 em vez de 403
+✅ Testado via Thunder Client no VS Code
+Pontos de atenção / troubleshooting
+Problema	Causa	Solução
+relation "Users" does not exist	AppDbContext sem DbSet<User> no momento da primeira migration; tabela nasceu como "User" (singular)	Fixar nome com .ToTable("Users") e gerar nova migration de sincronização (ou database drop em ambiente de teste)
+CS0246: AuthorizeAttribute não encontrado + erros em cascata	using colocado dentro do corpo da classe (só é válido no topo do arquivo)	Mover todos os using para o topo, antes do namespace
+Coluna NOT NULL adicionada em tabela com dados existentes	EF aplica um valor default (ex: -infinity para date) nos registros antigos	Aceitável em dados de teste; em produção, definir um default sensato ou tornar a coluna nullable inicialmente
+Usuário consegue editar/deletar hábito de outro usuário	Repositório não filtrava por dono nos métodos GetById/Update/Delete	Checar habit.UserId != GetCurrentUserId() no controller antes de agir
+Próximo módulo
+
+Módulo 4 — Ajustes finais e transição: com autenticação, CRUD protegido e arquitetura em camadas prontos, o próximo passo natural é aprofundar relacionamentos (categorias, HabitLog para registro diário de conclusão) e LINQ avançado para estatísticas — ou, se preferir, já conectar o frontend em Next.js ao que está pronto até aqui.

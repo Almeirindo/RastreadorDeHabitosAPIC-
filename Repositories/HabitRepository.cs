@@ -2,10 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using HabitTracker.Api.Data;
 using HabitTracker.Api.Models;
 
-
 namespace HabitTracker.Api.Repositories;
-
-
 
 public class HabitRepository : IHabitRepository
 {
@@ -17,10 +14,20 @@ public class HabitRepository : IHabitRepository
     }
 
     public async Task<IEnumerable<Habit>> GetAllAsync()
-        => await _context.Habits.ToListAsync();
+        => await _context.Habits
+            .Include(h => h.Category)
+            .ToListAsync();
+
+    public async Task<IEnumerable<Habit>> GetAllByUserIdAsync(int userId)
+        => await _context.Habits
+            .Include(h => h.Category)
+            .Where(h => h.UserId == userId)
+            .ToListAsync();
 
     public async Task<Habit?> GetByIdAsync(int id)
-        => await _context.Habits.FindAsync(id);
+        => await _context.Habits
+            .Include(h => h.Category)
+            .FirstOrDefaultAsync(h => h.Id == id);
 
     public async Task<Habit> CreateAsync(Habit habit)
     {
